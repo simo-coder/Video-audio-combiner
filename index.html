@@ -39,6 +39,11 @@ textarea{width:100%;min-height:220px;resize:vertical;font:.85rem/1.5 ui-monospac
 #status.err{color:var(--bad)}
 video{width:100%;max-height:70vh;background:#000;border-radius:10px;display:block}
 .hint{color:var(--mute);font-size:.88rem;margin:10px 0 0}
+.modes{gap:22px;margin-bottom:16px}
+.modes label{display:flex;gap:8px;align-items:center;cursor:pointer;font-weight:600}
+.modes input{accent-color:var(--accent);width:18px;height:18px;margin:0}
+#plain{min-height:150px;margin-bottom:10px}
+#aiPane,#pastePane{margin-bottom:16px}
 [hidden]{display:none!important}
 </style>
 </head>
@@ -58,7 +63,12 @@ video{width:100%;max-height:70vh;background:#000;border-radius:10px;display:bloc
   </section>
 
   <section>
-    <h2>2. Generate captions</h2>
+    <h2>2. Add captions</h2>
+    <div class="row modes" role="radiogroup" aria-label="Caption source">
+      <label><input type="radio" name="mode" value="ai" checked> Generate from the audio</label>
+      <label><input type="radio" name="mode" value="paste"> Paste my own text</label>
+    </div>
+    <div id="aiPane">
     <div class="row">
       <select id="model" aria-label="Caption model">
         <option value="tiny.en">English, fast (about 40 MB)</option>
@@ -69,7 +79,13 @@ video{width:100%;max-height:70vh;background:#000;border-radius:10px;display:bloc
       <button id="capBtn" class="primary" disabled>Generate captions</button>
     </div>
     <p class="hint">The model downloads once, then is cached by your browser. Edit the captions below before building the video.</p>
-    <textarea id="srt" spellcheck="true" aria-label="Captions in SRT format" placeholder="Captions appear here in SRT format. You can type or paste your own."></textarea>
+    </div>
+    <div id="pastePane" hidden>
+      <textarea id="plain" spellcheck="true" aria-label="Your caption text" placeholder="Paste the words spoken in the audio. Each sentence becomes a caption. You can also paste a ready-made .srt file here."></textarea>
+      <div class="row"><button id="plainBtn" class="primary" disabled>Create timed captions</button></div>
+      <p class="hint">Timing is estimated from where speech starts and ends in your audio. Check the result below and adjust any times that are off.</p>
+    </div>
+    <textarea id="srt" spellcheck="true" aria-label="Captions in SRT format" placeholder="Timed captions appear here in SRT format. You can edit them before building the video."></textarea>
   </section>
 
   <section>
@@ -100,11 +116,11 @@ let audioDuration = 0;
 
 const status = (m, err = false) => { $('status').textContent = m; $('status').className = err ? 'err' : ''; };
 const progress = p => { $('bar').style.width = Math.max(0, Math.min(1, p)) * 100 + '%'; };
-const refresh = () => {
-  $('capBtn').disabled = !audioFile;
-  $('buildBtn').disabled = !(videoFile && audioFile);
+const busy = on => {
+  $('capBtn').disabled = $('plainBtn').disabled = on || !audioFile;
+  $('buildBtn').disabled = on || !(videoFile && audioFile);
 };
-const busy = on => { $('capBtn').disabled = on || !audioFile; $('buildBtn').disabled = on || !(videoFile && audioFile); };
+const refresh = () => busy(false);
 const ext = f => (f.name.split('.').pop() || 'bin').replace(/[^a-z0-9]/gi, '').toLowerCase() || 'bin';
 
 $('vFile').addEventListener('change', e => {
@@ -175,6 +191,78 @@ $('capBtn').addEventListener('click', async () => {
   } finally { busy(false); }
 });
 
+/* ---------- pasted text → timed captions ---------- */
+function splitCues(text, max = 84) {
+  const parts = [];
+  for (const para of text.split(/\n+/)) {
+    for (let s of para.split(/(?<=[.!?…])\s+/)) {
+      s = s.trim();
+      while (s.length > max) {
+        let cut = s.lastIndexOf(' ', max);
+        if (cut < max * 0.5) cut = max;
+        parts.push(s.slice(0, cut).trim());
+        s = s.slice(cut).trim();
+      }
+      if (s) parts.push(s);
+    }
+  }
+  const out = [];
+  for (const p of parts) {
+    const last = out[out.length - 1];
+    if (last && last.length < 30 && (last + ' ' + p).length <= max) out[out.length - 1] = last + ' ' + p;
+    else out.push(p);
+  }
+  return out;
+}
+
+async function textToSrt(text) {
+  if (!audioFile) throw new Error('Choose the audio file first so the captions can be timed to it.');
+  status('Reading audio to time the captions…');
+  const x = await decodeMono16k(audioFile);
+  const win = 800, rms = [];                       // 50 ms windows at 16 kHz
+  for (let i = 0; i + win <= x.length; i += win) {
+    let s = 0;
+    for (let j = i; j < i + win; j++) s += x[j] * x[j];
+    rms.push(Math.sqrt(s / win));
+  }
+  let peak = 1e-6;
+  for (const v of rms) if (v > peak) peak = v;
+  const thr = peak * 0.05;
+  let a = rms.findIndex(v => v > thr), b = rms.length - 1;
+  while (b > 0 && rms[b] <= thr) b--;
+  if (a < 0) { a = 0; b = rms.length - 1; }
+  const t0 = a * 0.05, t1 = Math.min((b + 1) * 0.05, audioDuration);
+  const span = Math.max(t1 - t0, 1);
+  const cues = splitCues(text);
+  if (!cues.length) throw new Error('No text found to caption.');
+  const total = cues.reduce((n, c) => n + c.length, 0);
+  let t = t0;
+  return cues.map((c, i) => {
+    const s = t;
+    t += span * c.length / total;
+    const e = i === cues.length - 1 ? t0 + span : t - 0.05;
+    return `${i + 1}\n${stamp(s, ',')} --> ${stamp(Math.max(e, s + 0.3), ',')}\n${wrap(c)}\n`;
+  }).join('\n');
+}
+
+$('plainBtn').addEventListener('click', async () => {
+  const text = $('plain').value.trim();
+  if (!text) return status('Paste some caption text first.', true);
+  busy(true); progress(0);
+  try {
+    $('srt').value = text.includes('-->') ? text : await textToSrt(text);
+    progress(1); status('Captions ready. Edit them if needed, then build the video.');
+  } catch (err) {
+    console.error(err); status('Could not create captions: ' + (err.message || err), true);
+  } finally { busy(false); }
+});
+
+document.querySelectorAll('input[name=mode]').forEach(r => r.addEventListener('change', () => {
+  const paste = document.querySelector('input[name=mode]:checked').value === 'paste';
+  $('aiPane').hidden = paste;
+  $('pastePane').hidden = !paste;
+}));
+
 /* ---------- mute + replace audio + embed captions (ffmpeg.wasm) ---------- */
 async function getFFmpeg() {
   if (ffmpeg) return ffmpeg;
@@ -200,7 +288,12 @@ $('buildBtn').addEventListener('click', async () => {
     status('Preparing files…');
     await ff.writeFile(vIn, await FFmpegUtil.fetchFile(videoFile));
     await ff.writeFile(aIn, await FFmpegUtil.fetchFile(audioFile));
-    const srt = $('srt').value.trim();
+    let srt = $('srt').value.trim();
+    if (srt && !srt.includes('-->')) {
+      status('Timing your caption text…');
+      srt = await textToSrt(srt);
+      $('srt').value = srt;
+    }
     if (srt) await ff.writeFile('subs.srt', srt + '\n');
 
     const args = vcodec => {
